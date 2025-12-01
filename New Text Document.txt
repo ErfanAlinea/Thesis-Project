@@ -1,0 +1,286 @@
+import os
+import argparse
+import logging
+import joblib
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+from pathlib import Path
+from scipy.optimize import minimize
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, QuantileTransformer, StandardScaler
+from sklearn.impute import SimpleImputer
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_squared_error, r2_score
+from tensorflow.keras import layers, models, callbacks, regularizers
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - [%(levelname)s] - %(message)s',
+    datefmt='%H:%M:%S'
+)
+logger = logging.getLogger(name)
+
+# Constants
+DEFAULT_SEED = 42
+MODEL_SAVE_PATH = Path("models")
+DATA_PATH = Path("data")
+PLOTS_PATH = Path("reports/figures")
+
+# Ensure directories exist
+for path in [MODEL_SAVE_PATH, DATA_PATH, PLOTS_PATH]:
+    path.mkdir(parents=True, exist_ok=True)
+
+class FeatureEngineer(BaseEstimator, TransformerMixin):
+    """
+    Custom transformer for domain-specific feature engineering in corn silage.
+    """
+    def init(self):
+        # Soil water holding capacity approximation
+        self.soil_water_map = {'clay': 0.35, 'sandy': 0.25, 'loamy': 0.3}
+        
+    def fit(self, X, y=None):
+        return self
+        
+    def transform(self, X):
+        X = X.copy()
+        
+        # Calculate Water Stress Index
+        water_needs = X['soil_type'].apply(lambda x: self.soil_water_map.get(x, 0.3))
+        X['water_stress_idx'] = np.maximum(water_needs - (X['soil_moisture'] / 100.0), 0)
+        
+        # Irrigation Efficiency (avoid div by zero)
+        X['irrigation_efficiency'] = X['soil_moisture'] / (X['last_irrigation_time'] + 1e-5)
+        
+        # Interaction Features
+        X['temp_rad_interaction'] = X['temperature'] * X['solar_radiation']
+        X['nutrient_uptake_potential'] = X['npk_fertilizer_amount'] * X['soil_moisture']
+        
+        return X
+def create_dnn_model(input_dim_num, input_dim_cat):
+    """
+    Creates a dual-input Deep Neural Network.
+    """
+    # Numerical branch
+    input_num = layers.Input(shape=(input_dim_num,), name='input_numerical')
+    x = layers.Dense(128, activation='relu', kernel_regularizer=regularizers.l2(1e-4))(input_num)
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.3)(x)
+    
+    # Categorical branch
+    input_cat = layers.Input(shape=(input_dim_cat,), name='input_categorical')
+    y = layers.Dense(32, activation='relu')(input_cat)
+    
+    # Merge
+    combined = layers.concatenate([x, y])
+    z = layers.Dense(64, activation='relu')(combined)
+    z = layers.Dropout(0.2)(z)
+    z = layers.Dense(1)(z) # Linear output for regression
+    
+    model = models.Model(inputs=[input_num, input_cat], outputs=z)
+    model.compile(optimizer=tf.keras.optimizers.Adam(learning_rate=1e-3),
+                  loss='mse', metrics=['mae'])
+    return model
+
+def train_model(data_path, epochs=50, batch_size=32):
+    """
+    Main training pipeline.
+    """
+    logger.info(f"Loading data from {data_path}...")
+    try:
+        df = pd.read_csv(data_path)
+    except FileNotFoundError:
+        logger.error("Data file not found. Generating dummy data for demonstration...")
+        df = _create_dummy_data_if_missing(data_path)
+
+    # Split features and target
+    X = df.drop(columns=['yield'])
+    y = df['yield']
+    
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=DEFAULT_SEED)
+    
+    # Define features
+    num_feats = ['temperature', 'soil_moisture', 'solar_radiation', 'soil_salinity', 
+                 'soil_ph', 'npk_fertilizer_amount', 'last_irrigation_time',
+    'days_since_irrigation', 'health_index', 'planting_density', 
+                 'co2_level', 'pest_pressure', 'sunshine_hours', 'air_humidity']
+    cat_feats = ['soil_type', 'growth_stage']
+    
+    # preprocessing pipeline
+    preprocessor = ColumnTransformer([
+        ('num', Pipeline([
+            ('imputer', SimpleImputer(strategy='median')),
+            ('engineering', FeatureEngineer()),
+            ('scaler', QuantileTransformer(output_distribution='normal'))
+        ]), num_feats),
+        ('cat', Pipeline([
+            ('imputer', SimpleImputer(strategy='most_frequent')),
+            ('encoder', OneHotEncoder(sparse_output=False, handle_unknown='ignore'))
+        ]), cat_feats)
+    ])
+    
+    logger.info("Fitting preprocessor...")
+    X_train_processed = preprocessor.fit_transform(X_train)
+    X_test_processed = preprocessor.transform(X_test)
+    
+    # Calculate input dimensions for the neural net
+    cat_dim = len(preprocessor.named_transformers_['cat']['encoder'].get_feature_names_out())
+    num_dim = X_train_processed.shape[1] - cat_dim
+    
+    # Split processed data for dual-input model
+    def split_inputs(X_proc):
+        return [X_proc[:, :num_dim], X_proc[:, num_dim:]]
+    
+    model = create_dnn_model(num_dim, cat_dim)
+    
+    logger.info("Starting training...")
+    history = model.fit(
+        split_inputs(X_train_processed), y_train,
+        validation_split=0.2,
+        epochs=epochs,
+        batch_size=batch_size,
+        callbacks=[
+            callbacks.EarlyStopping(patience=8, restore_best_weights=True),
+            callbacks.ReduceLROnPlateau(factor=0.5, patience=4)
+        ],
+        verbose=1
+    )
+    
+    # Evaluation
+    preds = model.predict(split_inputs(X_test_processed)).flatten()
+    r2 = r2_score(y_test, preds)
+    rmse = np.sqrt(mean_squared_error(y_test, preds))
+    logger.info(f"Test Set Evaluation -> RMSE: {rmse:.4f}, R2: {r2:.4f}")
+    
+    # Save artifacts
+    model.save(MODEL_SAVE_PATH / "corn_yield_model.h5")
+    joblib.dump(preprocessor, MODEL_SAVE_PATH / "preprocessor.pkl")
+    joblib.dump(num_feats + cat_feats, MODEL_SAVE_PATH / "feature_names.pkl")
+    logger.info(f"Model and artifacts saved to {MODEL_SAVE_PATH}")
+    
+    return model, preprocessor
+
+def optimize_resources(model, preprocessor, sample_input):
+    """
+    Optimizes irrigation time and fertilizer amount for a given input sample.
+    """
+    
+    # Helper to prepare input for model
+    def predict_wrapper(x):
+        # x[0] = irrigation_time, x[1] = fertilizer
+        current_data = sample_input.copy()
+        current_data['last_irrigation_time'] = x[0]
+        current_data['npk_fertilizer_amount'] = x[1]
+        
+        df_single = pd.DataFrame([current_data])
+        
+        # Transform
+        processed = preprocessor.transform(df_single)
+        
+        # Get dimensions (hacky way to split, in prod store dims in config)
+        # Assuming we loaded the same preprocessor as training
+        # This part requires the exact same split logic as training
+        cat_encoder = preprocessor.named_transformers_['cat']['encoder']
+        cat_dim = len(cat_encoder.get_feature_names_out())
+        num_dim = processed.shape[1] - cat_dim
+        
+        pred = model.predict([processed[:, :num_dim], processed[:, num_dim:]], verbose=0)
+        return -pred[0][0] # Negative because we use 'minimize'
+    
+    # Constraints & Bounds
+    bounds = [(10, 120), (0, 100)] # Irrigation (min), Fertilizer (kg)
+    initial_guess = [sample_input['last_irrigation_time'], sample_input['npk_fertilizer_amount']]
+    
+    result = minimize(predict_wrapper, initial_guess, bounds=bounds, method='L-BFGS-B')
+    
+    if result.success:
+        return {
+            "optimized_irrigation": round(result.x[0], 2),
+            "optimized_fertilizer": round(result.x[1], 2),
+            "predicted_yield": round(-result.fun, 2)
+        }
+    return None
+# --- UTILS (To generate mock data if user doesn't have it) ---
+def _create_dummy_data_if_missing(filepath):
+    """
+    Generates synthetic data ONLY if csv is missing. 
+    In a real project, this would be a separate script or SQL query.
+    """
+    from scipy.stats import truncnorm
+    path = Path(filepath)
+    if path.exists():
+        return pd.read_csv(path)
+    
+    logger.warning("Generating synthetic dataset for demo purposes...")
+    N = 5000
+    data = {
+        'temperature': np.random.normal(25, 5, N),
+        'soil_moisture': np.random.uniform(20, 80, N),
+        'solar_radiation': np.random.normal(600, 100, N),
+        'soil_salinity': np.random.exponential(2, N),
+        'soil_ph': np.random.normal(6.5, 0.5, N),
+        'npk_fertilizer_amount': np.random.uniform(0, 50, N),
+        'last_irrigation_time': np.random.uniform(10, 60, N),
+        'days_since_irrigation': np.random.randint(0, 7, N),
+        'health_index': np.random.uniform(0.5, 1.0, N),
+        'planting_density': np.random.normal(5, 1, N),
+        'co2_level': np.random.normal(400, 20, N),
+        'pest_pressure': np.random.beta(2, 5, N),
+        'sunshine_hours': np.random.uniform(8, 14, N),
+        'air_humidity': np.random.uniform(30, 80, N),
+        'soil_type': np.random.choice(['clay', 'sandy', 'loamy'], N),
+        'growth_stage': np.random.choice(['vegetative', 'flowering', 'ripening'], N),
+    }
+    df = pd.DataFrame(data)
+    # Simple yield formula for ground truth
+    df['yield'] = (df['soil_moisture'] * 0.3 + df['npk_fertilizer_amount'] * 0.5 + 
+                   df['temperature'] * 0.2 + np.random.normal(0, 2, N))
+    
+    df.to_csv(path, index=False)
+    return df
+
+if name == "main":
+    parser = argparse.ArgumentParser(description="Corn Yield Prediction & Optimization Pipeline")
+    parser.add_argument('--epochs', type=int, default=30, help='Training epochs')
+    parser.add_argument('--batch_size', type=int, default=64, help='Batch size')
+    parser.add_argument('--mode', type=str, default='train', choices=['train', 'optimize'], help='Execution mode')
+    
+    args = parser.parse_args()
+    
+    data_file = DATA_PATH / "corn_data.csv"
+    
+    if args.mode == 'train':
+        model, preprocessor = train_model(data_file, epochs=args.epochs, batch_size=args.batch_size)
+        
+    elif args.mode == 'optimize':
+        # Load artifacts
+        try:
+            model = models.load_model(MODEL_SAVE_PATH / "corn_yield_model.h5")
+            preprocessor = joblib.load(MODEL_SAVE_PATH / "preprocessor.pkl")
+            
+            # Mock current field status
+            current_field = {
+                'temperature': 28.0, 'soil_moisture': 35.0, 'solar_radiation': 750.0,
+                'soil_salinity': 1.5, 'soil_ph': 6.8, 'npk_fertilizer_amount': 20.0,
+                'last_irrigation_time': 30.0, 'days_since_irrigation': 2,
+                'health_index': 0.8, 'planting_density': 5.0, 'co2_level': 410.0,
+                'pest_pressure': 0.1, 'sunshine_hours': 11.5, 'air_humidity': 40.0,
+                'soil_type': 'loamy', 'growth_stage': 'flowering'
+            }
+            
+            logger.info("Optimizing for field conditions...")
+            res = optimize_resources(model, preprocessor, current_field)
+            if res:
+                print("\n" + "="*30)
+                print(f"OPTIMIZATION RESULTS")
+                print("="*30)
+                print(f"Current Yield Est:  {res['predicted_yield']:.2f} (approx)")
+                print(f"Recommended Irrigation: {res['optimized_irrigation']} mins")
+                print(f"Recommended Fertilizer: {res['optimized_fertilizer']} kg/ha")
+                print("="*30 + "\n")
+                
+        except Exception as e:
+            logger.error(f"Failed to run optimization. Ensure model is trained first. Error: {e}")
